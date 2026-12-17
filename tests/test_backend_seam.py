@@ -107,7 +107,7 @@ def test_the_core_never_touches_a_destination_itself():
     ever appears in these modules, a new backend stops being one class and
     one registry line.
     """
-    for dotted in ("tools.memo_route", "classify", "hooks.admission_watch", "hooks.implicit_classify"):
+    for dotted in ("tools.memo_route", "classify", "hooks.memo_watch"):
         src = inspect.getsource(import_submodule(dotted))
         for forbidden in ("open(", "Path(", ".write_text(", ".read_text(", "os.path"):
             assert forbidden not in src, f"{dotted} touches a destination directly: {forbidden}"

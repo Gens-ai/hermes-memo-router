@@ -25,21 +25,102 @@ def _slugify(name: str) -> str:
     return slug or "unsorted"
 
 
-def _guess_line_style(existing_text: str) -> str:
-    """Look at the last non-empty lines of a file and guess how new
-    entries should be appended. Falls back to a plain "- " bullet for
-    an empty/new file, which is the most common markdown list style."""
+_FOOTER_HINTS = ("above the line", "add entries", "add new entries", "keep this last")
+_SEPARATORS = ("---", "***", "___")
+
+
+def _is_separator_line(line: str) -> bool:
+    """A horizontal rule CLOSES the entry above it; it is not a footer.
+
+    Treating it as part of the trailing footer block put a new memo above
+    the separator, i.e. inside the previous entry, where it read as one more
+    field of that entry instead of a new item.
+    """
+    return line.strip() in _SEPARATORS
+
+
+def _is_footer_line(line: str) -> bool:
+    """A template's closing instruction, not one of its entries.
+
+    Lists people keep by hand often end with a note to themselves — an
+    italic "*Add entries above the line as you go.*", an HTML comment.
+    Appending blindly puts the memo after it, which both ignores what the
+    file asked for and makes the style guess read a footer as if it were an
+    entry.
+    """
+    stripped = line.strip()
+    if not stripped or _is_separator_line(stripped):
+        return False
+    if stripped.startswith("<!--"):
+        return True
+    lowered = stripped.lower()
+    if any(hint in lowered for hint in _FOOTER_HINTS):
+        return True
+    # Wrapped in emphasis and not a bullet: "*note to self*", "_note_".
+    return (
+        len(stripped) > 2
+        and not stripped.startswith(("- ", "* ", "+ "))
+        and ((stripped.startswith("*") and stripped.endswith("*"))
+             or (stripped.startswith("_") and stripped.endswith("_")))
+    )
+
+
+def _entry_lines(existing_text: str) -> List[str]:
+    """Non-empty lines with the trailing footer and separators removed.
+
+    Used only to pick the append STYLE, so both have to go: the last line
+    that tells you how entries look is neither the footer nor the rule above
+    it.
+    """
     lines = [ln for ln in existing_text.splitlines() if ln.strip()]
+    while lines and (_is_footer_line(lines[-1]) or _is_separator_line(lines[-1])):
+        lines.pop()
+    return lines
+
+
+def _guess_line_style(existing_text: str) -> str:
+    """Look at the last real entry in a file and guess how new entries
+    should be appended. Falls back to a plain "- " bullet for an empty/new
+    file, which is the most common markdown list style.
+
+    Footer lines are skipped first: a file whose last line is "*Add entries
+    above the line*" is still a bulleted list, and reading that line as the
+    pattern produced unbulleted memos stuck under the footer.
+    """
+    lines = _entry_lines(existing_text)
     if not lines:
         return "- {text}"
     last = lines[-1]
-    if last.lstrip().startswith(("- ", "* ")):
+    if last.lstrip().startswith(("- ", "* ", "+ ")):
         prefix = last[: len(last) - len(last.lstrip())]
         bullet = last.lstrip()[0]
         return f"{prefix}{bullet} " + "{text}"
     if re.match(r"^\d+\.\s", last.lstrip()):
         return "{text}"  # numbered lists are awkward to append to safely; just append the raw line
+    if last.lstrip().startswith("#"):
+        # A heading-structured file (## Entry / - **Field:** ...). Bulleting
+        # the memo keeps it readable without inventing a heading for it.
+        return "- {text}"
     return "{text}"
+
+
+def _insert_with_footer(existing: str, line: str) -> str:
+    """`existing` with `line` added, placed ABOVE any trailing footer block."""
+    if not existing.strip():
+        return line + "\n"
+    kept = existing.splitlines()
+    tail: List[str] = []
+    # Peel the trailing footer block (and the blank lines around it) off the end.
+    while kept:
+        candidate = kept[-1]
+        if not candidate.strip() or _is_footer_line(candidate):
+            tail.insert(0, kept.pop())
+            continue
+        break
+    if not tail:
+        return existing + ("" if existing.endswith("\n") else "\n") + line + "\n"
+    body = "\n".join(kept)
+    return body + "\n" + line + "\n" + "\n".join(tail) + "\n"
 
 
 class LocalMarkdownBackend(Backend):
@@ -96,10 +177,22 @@ class LocalMarkdownBackend(Backend):
                 # A hand-written note_templates entry with a stray placeholder
                 # must not cost the user their memo.
                 line = text.strip()
-            with target.open("a") as f:
-                if existing and not existing.endswith("\n"):
-                    f.write("\n")
-                f.write(line.rstrip("\n") + "\n")
+            # Rewrite rather than append: the memo goes above any trailing
+            # footer the file asked us to keep last. Write to a sibling temp
+            # file and replace, so an interrupted write cannot truncate a
+            # list the user has been keeping by hand for years.
+            updated = _insert_with_footer(existing, line.rstrip("\n"))
+            tmp = target.with_name(target.name + ".memo-router.tmp")
+            # The temp file is a write too: same gates, no exceptions.
+            allowed, error, _checks = guard_write(tmp, self.base_dir)
+            if not allowed:
+                return RouteResult(ok=False, category=category, destination="", error=error)
+            try:
+                tmp.write_text(updated)
+                tmp.replace(target)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
             return RouteResult(ok=True, category=category, destination=str(target), created_new_destination=created_new)
         except Exception as exc:
             # route() runs inside hook callbacks that swallow exceptions, so a

@@ -149,32 +149,6 @@ def test_route_never_raises_on_a_missing_destination():
         assert not result.ok and result.error
 
 
-def test_implicit_pass_stays_silent_and_costs_nothing_when_disabled():
-    """implicit_enabled: false must short-circuit before any LLM call."""
-    make_hook = import_submodule("hooks.implicit_classify").make_implicit_classify_hook
-
-    calls = []
-
-    class Ctx:
-        class llm:
-            @staticmethod
-            def complete_structured(*a, **kw):
-                calls.append(kw)
-                raise AssertionError("the disabled pass must not call the model")
-
-    def categories():
-        raise AssertionError("the disabled pass must not touch the backend")
-
-    hook = make_hook(Ctx(), categories, enabled=False)
-    out = hook(
-        session_id="s", task_id="t", turn_id="1",
-        user_message="the gravel bar below the second bridge was good today",
-        is_first_turn=False,
-    )
-    assert out is None
-    assert calls == []
-
-
 if __name__ == "__main__":
     passed = failed = 0
     for name, fn in sorted(globals().items()):
