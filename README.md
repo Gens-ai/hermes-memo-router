@@ -46,24 +46,32 @@ already in that directory — the plugin ships no taxonomy of its own.
 |---|---|---|
 | Tool | `memo_route` | Classify text and file it. The model calls this after you confirm. |
 | Command | `/memo <text>` | File something directly, without waiting for a trigger. |
-| Hook | `pre_gateway_dispatch` | Keyword watch on every inbound gateway message. |
+| Hook | `post_gateway_admission` | Keyword watch on each **admitted** inbound gateway message. |
 | Hook | `pre_llm_call` | Implicit classification pass on every message. |
 | Skill | `memo-router-routing` | Category-discovery and first-run guidance for the model. |
 
 Most of what you will notice happens without a tool call: the two hooks run
-on every message, one of them rewrites the message text and the other adds
-context to the turn. See [Disclosures](#disclosures) for exactly what that
-means.
+on every message, one of them answering the confirmation round trip itself
+and the other adding context to the turn. See
+[Disclosures](#disclosures) for exactly what that means.
 
 ## How it catches memos
 
-- **Keyword watch** (`pre_gateway_dispatch`) — scans each incoming message
-  for the word "memo" (configurable) as it arrives. On a hit it first asks
-  the model whether this is really a request to file something, so talking
-  *about* memos does not trigger it. Then it classifies the text and asks you
-  to confirm with the destination already resolved, rather than a blind
-  yes/no that only reveals where the memo went afterwards. Reply `yes`, `no`,
-  or just name a different category to override it on the spot.
+- **Keyword watch** (`post_gateway_admission`) — scans each incoming message
+  for the word "memo" (configurable) *after* the gateway has authorized the
+  sender, admitted the bot and dispatched slash commands. On a hit it first
+  asks the model whether this is really a request to file something, so
+  talking *about* memos does not trigger it. Then it classifies the text and
+  asks you to confirm with the destination already resolved, rather than a
+  blind yes/no that only reveals where the memo went afterwards. Reply
+  `yes`, `no`, or just name a different category to override it on the spot.
+
+  Two consequences worth knowing. The confirmation exchange **consumes the
+  message**: it is answered on the gateway's own reply path and starts no
+  agent turn, so asking and filing cost no model call beyond the
+  classification itself. And the pending confirmation is keyed to **you**,
+  not to the room — in a group chat nobody else's `yes` can confirm or
+  cancel your memo.
 - **Implicit classification** (`pre_llm_call`) — a second, higher-bar pass
   over every message, catching memo-worthy content that never said the
   keyword. This is also what covers voice messages: by the time Hermes's own
@@ -112,12 +120,13 @@ takes you at your word.
   plugin's isolated `plugin_data_dir()`, it is wherever you already keep
   notes. No other filesystem access, and see
   [Where it will and will not write](#where-it-will-and-will-not-write).
-- **It rewrites your incoming messages.** On a keyword hit (or a reply to a
-  pending confirmation) the `pre_gateway_dispatch` hook replaces the message
-  text with an instruction to the model, through the documented
-  skip/rewrite/allow contract, so the confirmation question goes out on
-  Hermes's own reply path instead of a direct send. Your original wording is
-  quoted inside that instruction and is what gets filed.
+- **It consumes some of your gateway messages.** On a keyword hit, or on a
+  reply to a confirmation it is holding, the `post_gateway_admission` hook
+  answers the message itself and tells the gateway the message is handled, so
+  that exchange never becomes an agent turn and is not recorded as one. It
+  runs only on messages the gateway has already authorized, so an unapproved
+  sender cannot reach it; any error inside it falls through to the ordinary
+  turn rather than dropping your message.
 - **It injects context into turns.** On a high-confidence implicit match the
   `pre_llm_call` hook adds a line to the turn's context offering to file the
   content. It never blocks or suppresses a turn.
@@ -130,9 +139,9 @@ takes you at your word.
   away; the keyword trigger does not need it.
 - **No network calls, no subprocesses, no stored credentials, no telemetry.**
 - **Internal state only:** a small JSON file under the plugin's own
-  `plugin_data_dir()` holding short-TTL per-session pending confirmations
-  (the quoted memo text, its proposed category, and a timestamp). Cleared on
-  resolution or TTL expiry.
+  `plugin_data_dir()` holding short-TTL pending confirmations, keyed per
+  sender per conversation (the quoted memo text, its proposed category, and
+  a timestamp). Cleared on resolution or TTL expiry.
 
 ## Config
 
@@ -230,6 +239,7 @@ python3 tests/test_text_cleanup.py
 python3 tests/test_implicit_gate.py
 python3 tests/test_path_guard.py
 python3 tests/test_backend_seam.py
+python3 tests/test_admission_watch.py
 # or, with pytest installed:
 python3 -m pytest tests -q
 ```
@@ -237,22 +247,30 @@ python3 -m pytest tests -q
 `tests/test_path_guard.py` is the adversarial arm: traversal, absolute
 paths, an escaping symlink, a `category_overrides` value pointed out of the
 tree, and the Hermes home itself all have to come back refused, with the
-ordinary memo still filed. `tests/test_backend_seam.py` covers the
-extension point described above.
+ordinary memo still filed. `tests/test_admission_watch.py` covers who may
+fire the gateway trigger and whose reply counts: a slash command is left to
+the gateway, a message with no identifiable sender neither triggers nor
+confirms, and a bystander in a group can neither confirm nor cancel someone
+else's memo. `tests/test_backend_seam.py` covers the extension point
+described above.
 
 ## Verified behaviour
 
-Exercised end-to-end against a live Hermes gateway (Telegram), not only in
-unit tests:
+Exercised against a live Hermes gateway (Telegram), not only in unit tests:
 
 - `/memo <text>` files to the correct existing category file, or falls back
   to `unsorted_file` when no category matches, mirroring the fallback file's
   own append style.
 - The `pre_llm_call` implicit pass fires on real messages, with the
   `ctx.llm.complete_structured()` calls confirmed in the gateway logs.
-- The `pre_gateway_dispatch` keyword watch intercepts a real inbound
-  message, classifies it before asking, resolves a `yes`/`no`/category
-  override reply, and hands off to the tool. Checked on disk.
+- The keyword watch intercepts a real inbound message, classifies it before
+  asking, and resolves a `yes`/`no`/category-override reply, with the result
+  checked on disk. **Caveat:** that run was against the previous
+  `pre_gateway_dispatch` implementation. The current
+  `post_gateway_admission` flow — same classification, same confirmation,
+  now answering the message itself instead of instructing the model — is
+  covered by `tests/test_admission_watch.py` and has not yet been re-run
+  through a live gateway.
 - The `obsidian` backend creates atomic notes with the right
   frontmatter and tags and appends `[[wikilinks]]` to matching category
   notes, both in unit tests and through the live gateway.

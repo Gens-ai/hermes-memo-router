@@ -10,7 +10,7 @@ import logging
 
 from .backends.registry import get_backend
 from .hooks.implicit_classify import make_implicit_classify_hook
-from .hooks.keyword_watch import make_keyword_watch_hook
+from .hooks.admission_watch import make_admission_watch_hook
 from .pending_store import PendingStore
 from .tools.memo_route import make_memo_route_handler
 from .schemas.memo_route import MEMO_ROUTE
@@ -67,8 +67,8 @@ def register(ctx) -> None:
     )
 
     ctx.register_hook(
-        "pre_gateway_dispatch",
-        make_keyword_watch_hook(keyword, pending_store, ctx, _get_backend),
+        "post_gateway_admission",
+        make_admission_watch_hook(keyword, pending_store, ctx, _get_backend, memo_route_handler),
     )
 
     ctx.register_hook(

@@ -47,8 +47,10 @@ def make_implicit_classify_hook(
         if not isinstance(text, str) or len(text.strip()) < 8:
             return None
         if keyword_only:
-            # "[memo-router] ..." is the keyword hook's own rewrite: already
-            # handled there, and it always contains the plugin's name.
+            # "[memo-router] ..." is this hook's own injected context coming
+            # back round on a later turn; classifying it again would just
+            # re-suggest what was already offered, and it always contains
+            # the plugin's name.
             if text.lstrip().startswith("[memo-router]") or not keyword_re.search(text):
                 return None
         try:
